@@ -195,7 +195,8 @@ export function shouldOfferPerk(
 /** Human-readable brief the persona uses to phrase the chosen tactic. */
 export const TACTIC_BRIEF: Record<Tactic, string> = {
   ANCHOR: 'Open close to the list price. Confident, not apologetic.',
-  JUSTIFY: 'Justify the price with something concrete: build quality, materials, festive season, free returns.',
+  JUSTIFY:
+    'Justify the price with ONE concrete detail from PRODUCT_NOTES (material, feature). Never claim returns, warranty, delivery times or a sale season — you have no facts about them.',
   VOLUME: 'Point out that buying more units gets a better price per unit. Invite them to take 2 or 3.',
   BUNDLE: 'Suggest adding another item from this store — the pair gets a better deal than either alone.',
   PERK_SHIPPING: 'Hold the price but throw in free shipping to close the gap.',
@@ -205,6 +206,7 @@ export const TACTIC_BRIEF: Record<Tactic, string> = {
   SCARCITY: 'Stock really is low — mention how few are left. State the true number you are given, never invent one.',
   SOCIAL_PROOF: 'Others really are haggling this item — mention it. Use the true number you are given, never invent one.',
   URGENCY: 'The agreed price genuinely locks for 10 minutes only. Mention the deadline honestly.',
-  RECIPROCITY: 'Make them feel it is a personal favour — "for you only", "special price, my friend".',
+  RECIPROCITY:
+    'Make it feel personal — "for you", "since you asked nicely". Only call it a special price if your price actually moved this turn.',
   WALK_AWAY: 'This is your final number. Polite, warm, but immovable.',
 };
