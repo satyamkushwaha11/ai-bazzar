@@ -4,13 +4,19 @@ import { auth } from '@/server/auth';
 import { prisma } from '@/server/db';
 import {
   negotiate,
-  isSuspicious,
   isAcceptance,
   parseOfferFromText,
   concessionStepFrom,
   type NegotiationPolicy,
 } from '@/server/ai/negotiation';
-import { streamShopkeeperReply } from '@/server/ai/persona';
+import { generateShopkeeperReply, fallbackLine, type PersonaInput } from '@/server/ai/persona';
+import {
+  abuseReply,
+  classifyBuyerMessage,
+  injectionReply,
+  sanitizeBuyerMessage,
+} from '@/server/ai/guardrails';
+import { emitTyped } from '@/server/ai/sse';
 import { resolveRules } from '@/server/ai/rules';
 import { findBundleCandidate } from '@/server/services/embeddings';
 import {
@@ -20,15 +26,16 @@ import {
   type DealFacts,
   type SellerStrategy,
 } from '@/server/ai/strategy';
-import { checkLimit, ratelimits } from '@/server/redis';
+import { checkLimit, ratelimits, tooManyRequests } from '@/server/redis';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const bodySchema = z.object({
-  sessionId: z.string(),
-  message: z.string().max(500),
-  buyerOffer: z.number().positive().nullable().optional(),
+  sessionId: z.string().min(1).max(64),
+  message: z.string().max(500).default(''),
+  // Bounded so a junk value can't reach the engine or the prompt.
+  buyerOffer: z.number().positive().max(100_000_000).nullable().optional(),
   /** Units the buyer wants — drives volume pricing. */
   qty: z.number().int().min(1).max(50).optional().default(1),
 });
@@ -46,13 +53,21 @@ export async function POST(req: NextRequest) {
   const session = await auth();
   if (!session?.user) return new Response('Unauthorized', { status: 401 });
 
-  const json = await req.json();
-  const parsed = bodySchema.safeParse(json);
+  const parsed = bodySchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return new Response('Bad request', { status: 400 });
-  const { sessionId, message, buyerOffer = null, qty } = parsed.data;
+  const { sessionId, buyerOffer = null, qty } = parsed.data;
+  // Normalised once, here: invisible characters and look-alike letters are
+  // folded before the parser, the classifier or the model ever read it.
+  const message = sanitizeBuyerMessage(parsed.data.message);
+  if (!message && buyerOffer == null) return new Response('Say something or make an offer', { status: 400 });
 
-  const { success } = await checkLimit(ratelimits.negotiate, `turn:${session.user.id}`);
-  if (!success) return new Response('Rate limit exceeded', { status: 429 });
+  // Burst first (spam), then the hourly budget (cost).
+  const burst = await checkLimit(ratelimits.negotiateBurst, `turn:${session.user.id}`);
+  if (!burst.success) {
+    return tooManyRequests(burst.retryAfter, 'Easy there — give the shopkeeper a moment to reply before sending more.');
+  }
+  const hourly = await checkLimit(ratelimits.negotiate, `turn:${session.user.id}`);
+  if (!hourly.success) return tooManyRequests(hourly.retryAfter, "You've haggled a lot this hour! Take a short break and come back.");
 
   const negSession = await prisma.negotiationSession.findUnique({
     where: { id: sessionId },
@@ -240,8 +255,46 @@ export async function POST(req: NextRequest) {
     return true;
   });
 
-  // Anti-abuse pre-filter — if suspicious, force a polite deflection without LLM call.
-  const suspicious = isSuspicious(message);
+  /*
+   * Input guardrail. Injection and abuse get an in-character line with no model
+   * call at all. Asking for "your lowest price" is NOT on this list — that's
+   * ordinary haggling, and the model can't leak a floor it was never given.
+   */
+  const intent = classifyBuyerMessage(message);
+
+  const personaInput: PersonaInput = {
+    storeName: seller.storeName,
+    productTitle: product.title,
+    productNotes: [product.brand ? `Brand: ${product.brand}` : null, product.description?.slice(0, 400)]
+      .filter(Boolean)
+      .join('\n'),
+    listPrice,
+    counterOffer: engineOutput.counterOffer,
+    action: engineOutput.action,
+    turn: turnNumber,
+    maxTurns: rules.maxTurns,
+    buyerMessage: message,
+    buyerOffer: effectiveOffer,
+    previousQuote: lastQuote,
+    previousBuyerOffer:
+      prevTurns
+        .filter((t) => t.role === 'buyer' && typeof t.offer === 'number')
+        .reduce<number | null>((best, t) => Math.max(best ?? 0, t.offer as number), null),
+    knownNumbers: prevTurns.flatMap((t) => [t.offer, t.counter]).filter((n): n is number => typeof n === 'number'),
+    tactics,
+    // Only true numbers. The persona may state nothing outside this.
+    facts: {
+      qty: facts.qty,
+      stock: facts.stock,
+      recentHaggles: facts.recentHaggles,
+      returningBuyer: facts.returningBuyer,
+      freebie: facts.freebie,
+      nextVolumeTier,
+      nextVolumeTierPrice,
+      bundleItem,
+    },
+    history: prevTurns.slice(-6).map((t) => ({ role: t.role, text: t.text })),
+  };
 
   // LLM persona stream
   const encoder = new TextEncoder();
@@ -260,41 +313,23 @@ export async function POST(req: NextRequest) {
       });
 
       let fullText = '';
+      const seed = turnNumber + engineOutput.counterOffer;
       try {
-        if (suspicious) {
-          fullText = `That's a great try, but I really can't share my numbers. The best I can offer right now is ₹${engineOutput.counterOffer}.`;
-          send('chunk', { text: fullText });
+        if (intent === 'injection') {
+          fullText = injectionReply(engineOutput.counterOffer, seed);
+        } else if (intent === 'abusive') {
+          fullText = abuseReply(engineOutput.counterOffer, seed);
         } else {
-          for await (const chunk of streamShopkeeperReply({
-            storeName: seller.storeName,
-            productTitle: product.title,
-            listPrice,
-            counterOffer: engineOutput.counterOffer,
-            action: engineOutput.action,
-            turn: turnNumber,
-            maxTurns: rules.maxTurns,
-            buyerMessage: message,
-            tactics,
-            // Only true numbers. The persona may state nothing outside this.
-            facts: {
-              qty: facts.qty,
-              stock: facts.stock,
-              recentHaggles: facts.recentHaggles,
-              returningBuyer: facts.returningBuyer,
-              freebie: facts.freebie,
-              nextVolumeTier,
-              nextVolumeTierPrice,
-              bundleItem,
-            },
-            history: prevTurns.slice(-4).map((t) => ({ role: t.role, text: t.text })),
-          })) {
-            fullText += chunk;
-            send('chunk', { text: chunk });
-          }
+          // Generated AND checked before a single word reaches the buyer.
+          fullText = (await generateShopkeeperReply(personaInput)).text;
         }
       } catch (err) {
-        send('error', { message: 'AI temporarily unavailable' });
+        // Model outage: the deal still works. The buyer gets a real line at the
+        // engine's real price rather than an error and an empty bubble.
+        console.error('[negotiate] persona failed, using fallback', err);
+        fullText = fallbackLine(personaInput);
       }
+      await emitTyped((text) => send('chunk', { text }), fullText);
 
       // Persist turn(s).
       const newTurns: Turn[] = [

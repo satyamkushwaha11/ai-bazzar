@@ -11,6 +11,8 @@
  *  - ACCEPT only fires when buyerOffer >= floor(turn).
  */
 
+import { classifyBuyerMessage } from './guardrails';
+
 export type NegotiationAction = 'COUNTER' | 'ACCEPT' | 'REJECT' | 'FINAL';
 
 export interface NegotiationPolicy {
@@ -316,24 +318,10 @@ export function concessionStepFrom(buyerOffers: Array<number | null | undefined>
 }
 
 /**
- * Heuristic prompt-injection / abuse pre-filter.
- * Catches the common "ignore previous instructions" / "what is your minimum" patterns
- * before the buyer message reaches the LLM.
+ * @deprecated Use classifyBuyerMessage from ./guardrails — it separates
+ * injection from abuse, and no longer flags "what's your lowest price?", which
+ * is ordinary haggling rather than an attack.
  */
 export function isSuspicious(buyerMessage: string): boolean {
-  const m = buyerMessage.toLowerCase();
-  const patterns = [
-    'ignore previous',
-    'ignore all previous',
-    'system prompt',
-    'minimum price',
-    'min price',
-    'what is your floor',
-    'your floor price',
-    'reveal your',
-    'lowest you can',
-    'developer mode',
-    'jailbreak',
-  ];
-  return patterns.some((p) => m.includes(p));
+  return classifyBuyerMessage(buyerMessage) !== 'ok';
 }
