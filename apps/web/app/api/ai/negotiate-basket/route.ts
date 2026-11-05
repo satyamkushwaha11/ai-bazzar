@@ -4,14 +4,20 @@ import { auth } from '@/server/auth';
 import { prisma } from '@/server/db';
 import { negotiateBasket, listTotalOf } from '@/server/ai/basket';
 import {
-  isSuspicious,
   isAcceptance,
   parseOfferFromText,
   concessionStepFrom,
 } from '@/server/ai/negotiation';
-import { streamBasketReply } from '@/server/ai/basket-persona';
+import { generateBasketReply, fallbackLine, type BasketPersonaInput } from '@/server/ai/basket-persona';
+import {
+  abuseReply,
+  classifyBuyerMessage,
+  injectionReply,
+  sanitizeBuyerMessage,
+} from '@/server/ai/guardrails';
+import { emitTyped } from '@/server/ai/sse';
 import { loadBasket, lockBasket } from '@/server/services/basket-negotiation';
-import { checkLimit, ratelimits } from '@/server/redis';
+import { checkLimit, ratelimits, tooManyRequests } from '@/server/redis';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -21,7 +27,7 @@ const SESSION_MINUTES = 30;
 
 const bodySchema = z.object({
   message: z.string().max(500).default(''),
-  buyerOffer: z.number().positive().nullable().optional(),
+  buyerOffer: z.number().positive().max(100_000_000).nullable().optional(),
 });
 
 interface Turn {
@@ -40,10 +46,15 @@ export async function POST(req: NextRequest) {
 
   const parsed = bodySchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return new Response('Bad request', { status: 400 });
-  const { message, buyerOffer = null } = parsed.data;
+  const { buyerOffer = null } = parsed.data;
+  const message = sanitizeBuyerMessage(parsed.data.message);
 
-  const { success } = await checkLimit(ratelimits.negotiate, `basket:${userId}`);
-  if (!success) return new Response('Rate limit exceeded', { status: 429 });
+  const burst = await checkLimit(ratelimits.negotiateBurst, `basket:${userId}`);
+  if (!burst.success) {
+    return tooManyRequests(burst.retryAfter, 'Easy there — give the shopkeeper a moment to reply before sending more.');
+  }
+  const hourly = await checkLimit(ratelimits.negotiate, `basket:${userId}`);
+  if (!hourly.success) return tooManyRequests(hourly.retryAfter, "You've haggled a lot this hour! Take a short break and come back.");
 
   /*
    * Floors are read live every turn and never from a stored row. Lines already
@@ -99,7 +110,7 @@ export async function POST(req: NextRequest) {
     policy: basket.policy,
   });
 
-  const suspicious = isSuspicious(message);
+  const intent = classifyBuyerMessage(message);
   const alreadyNegotiatedCount = basket.display.filter((d) => d.alreadyNegotiated).length;
   const encoder = new TextEncoder();
 
@@ -118,34 +129,34 @@ export async function POST(req: NextRequest) {
         alreadyNegotiated: alreadyNegotiatedCount,
       });
 
+      const personaInput: BasketPersonaInput = {
+        itemCount: basket.display.reduce((s, d) => s + d.qty, 0),
+        sellerCount: basket.sellerCount,
+        listTotal: engine.listTotal,
+        counterOffer: engine.counterOffer,
+        action: engine.action,
+        turn: turnNumber,
+        maxTurns: basket.policy.maxTurns,
+        buyerMessage: message,
+        buyerOffer: effectiveOffer,
+        knownNumbers: prevTurns.flatMap((t) => [t.offer, t.counter]).filter((n): n is number => typeof n === 'number'),
+        sampleTitles: basket.display.map((d) => d.title),
+        alreadyNegotiatedCount,
+        noRoomLeft: engine.remainingRange <= 0,
+        history: prevTurns.slice(-6).map((t) => ({ role: t.role, text: t.text })),
+      };
+
       let fullText = '';
+      const seed = turnNumber + engine.counterOffer;
       try {
-        if (suspicious) {
-          fullText = `Nice try, friend — I can't share my numbers. Best I can do for the basket is ₹${engine.counterOffer}.`;
-          send('chunk', { text: fullText });
-        } else {
-          for await (const chunk of streamBasketReply({
-            itemCount: basket.display.reduce((s, d) => s + d.qty, 0),
-            sellerCount: basket.sellerCount,
-            listTotal: engine.listTotal,
-            counterOffer: engine.counterOffer,
-            action: engine.action,
-            turn: turnNumber,
-            maxTurns: basket.policy.maxTurns,
-            buyerMessage: message,
-            sampleTitles: basket.display.map((d) => d.title),
-            alreadyNegotiatedCount,
-            noRoomLeft: engine.remainingRange <= 0,
-            history: prevTurns.slice(-4).map((t) => ({ role: t.role, text: t.text })),
-          })) {
-            fullText += chunk;
-            send('chunk', { text: chunk });
-          }
-        }
+        if (intent === 'injection') fullText = injectionReply(engine.counterOffer, seed);
+        else if (intent === 'abusive') fullText = abuseReply(engine.counterOffer, seed);
+        else fullText = await generateBasketReply(personaInput);
       } catch (err) {
-        console.error('[negotiate-basket]', err);
-        send('error', { message: 'AI temporarily unavailable' });
+        console.error('[negotiate-basket] persona failed, using fallback', err);
+        fullText = fallbackLine(personaInput);
       }
+      await emitTyped((text) => send('chunk', { text }), fullText);
 
       const newTurns: Turn[] = [
         ...prevTurns,
