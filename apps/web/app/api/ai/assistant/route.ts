@@ -3,7 +3,8 @@ import { z } from 'zod';
 import type OpenAI from 'openai';
 import { auth } from '@/server/auth';
 import { openai, MODEL } from '@/server/ai/client';
-import { checkLimit, ratelimits } from '@/server/redis';
+import { checkLimit, clientIp, ratelimits, tooManyRequests } from '@/server/redis';
+import { classifyBuyerMessage, fenceUntrusted, sanitizeBuyerMessage } from '@/server/ai/guardrails';
 import {
   SYSTEM_PROMPT,
   TOOLS,
@@ -34,17 +35,28 @@ export async function POST(req: NextRequest) {
 
   const parsed = bodySchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return new Response('Bad request', { status: 400 });
-  const { message, history } = parsed.data;
+  // Client-supplied history is untrusted: normalise every turn, not just the live one.
+  const message = sanitizeBuyerMessage(parsed.data.message);
+  if (!message) return new Response('Bad request', { status: 400 });
+  const history = parsed.data.history.map((h) => ({
+    role: h.role,
+    content: h.role === 'user' ? sanitizeBuyerMessage(h.content) : h.content.slice(0, 2000),
+  }));
 
   // Browsing is open to anyone; only cart writes need an account. Anonymous
   // users share a key per IP, so the limiter still bounds an unauthenticated
   // flood — each turn can fan out to several model calls.
   const userId = session?.user?.id ?? null;
-  const rateKey = userId ?? req.headers.get('x-forwarded-for') ?? 'anon';
-  const { success } = await checkLimit(ratelimits.ai, `assistant:${rateKey}`);
-  if (!success) return new Response('Rate limit exceeded', { status: 429 });
+  // First hop only — the raw XFF header is client-appendable, so keying on it
+  // let one client mint unlimited fresh buckets.
+  const rateKey = userId ?? `ip:${clientIp(req.headers)}`;
+  const limit = await checkLimit(ratelimits.ai, `assistant:${rateKey}`);
+  if (!limit.success) return tooManyRequests(limit.retryAfter);
 
   if (!openai) return new Response('AI is not configured', { status: 503 });
+
+  // Obvious injection never reaches the model (which can write to the cart).
+  const injected = classifyBuyerMessage(message) === 'injection';
 
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
@@ -55,8 +67,15 @@ export async function POST(req: NextRequest) {
       const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
         { role: 'system', content: SYSTEM_PROMPT },
         ...history.map((h) => ({ role: h.role, content: h.content }) as const),
-        { role: 'user', content: message },
+        { role: 'user', content: fenceUntrusted(message) },
       ];
+
+      if (injected) {
+        send('chunk', { text: "I'm just here to help you shop 🙂 Tell me what you're looking for — a budget and a use case is a great start." });
+        send('done', {});
+        controller.close();
+        return;
+      }
 
       // Products surfaced this turn, so the client can render real cards rather
       // than parsing them back out of the model's prose.
