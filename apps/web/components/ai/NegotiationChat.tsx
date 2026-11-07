@@ -77,13 +77,23 @@ export function NegotiationChat({ open, onOpenChange, variantId, productTitle, s
 
   async function send() {
     if (!sessionId || streaming || locked) return;
-    const text = input.trim();
-    if (!text) return;
     const buyerOffer = offer.trim() ? Number(offer) : null;
+    // An offer on its own is a complete message — don't make them type words too.
+    const text = input.trim() || (buyerOffer ? `How about ${formatINR(buyerOffer)}?` : '');
+    if (!text) return;
+    const prevInput = input;
+    const prevOffer = offer;
     setInput('');
     setOffer('');
     setMessages((m) => [...m, { role: 'buyer', text }, { role: 'shopkeeper', text: '', pending: true }]);
     setStreaming(true);
+
+    // Undo the optimistic bubbles and give the buyer their words back.
+    const rollback = () => {
+      setMessages((m) => m.slice(0, -2));
+      setInput(prevInput);
+      setOffer(prevOffer);
+    };
 
     try {
       const res = await fetch('/api/ai/negotiate', {
@@ -91,6 +101,25 @@ export function NegotiationChat({ open, onOpenChange, variantId, productTitle, s
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId, message: text, buyerOffer, qty }),
       });
+      if (res.status === 429) {
+        const body = (await res.json().catch(() => null)) as { message?: string } | null;
+        rollback();
+        toast.message(body?.message ?? 'Slow down a little — try again in a moment.');
+        return;
+      }
+      if (res.status === 410) {
+        // Session timed out. Start a fresh one quietly; their draft is restored.
+        rollback();
+        setSessionId(null);
+        setTurn(null);
+        toast.message('That haggle timed out — starting a fresh one with the shopkeeper.');
+        return;
+      }
+      if (res.status === 401) {
+        rollback();
+        toast.error('Please sign in again to keep haggling.');
+        return;
+      }
       if (!res.ok || !res.body) throw new Error('Stream failed');
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
@@ -129,8 +158,8 @@ export function NegotiationChat({ open, onOpenChange, variantId, productTitle, s
         }
       }
     } catch (e) {
-      toast.error('Something went wrong');
-      setMessages((m) => m.slice(0, -1));
+      rollback();
+      toast.error('Connection hiccup — your message is back in the box, try sending again.');
     } finally {
       setStreaming(false);
     }
@@ -291,7 +320,14 @@ export function NegotiationChat({ open, onOpenChange, variantId, productTitle, s
                     <span className="absolute left-2 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">₹</span>
                     <Input
                       value={offer}
-                      onChange={(e) => setOffer(e.target.value.replace(/[^0-9]/g, ''))}
+                      onChange={(e) => setOffer(e.target.value.replace(/[^0-9]/g, '').slice(0, 9))}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          send();
+                        }
+                      }}
+                      inputMode="numeric"
                       placeholder="offer"
                       aria-label="Your offer per unit"
                       className="tabular h-9 w-20 pl-5 text-sm"
@@ -300,11 +336,24 @@ export function NegotiationChat({ open, onOpenChange, variantId, productTitle, s
                   <Input
                     value={input}
                     onChange={(e) => setInput(e.target.value)}
-                    onKeyDown={(e) => e.key === 'Enter' && send()}
-                    placeholder='e.g. "free shipping?"'
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        send();
+                      }
+                    }}
+                    maxLength={500}
+                    placeholder={streaming ? 'Shopkeeper is typing…' : 'e.g. "student hoon, thoda kam?"'}
+                    aria-label="Message the shopkeeper"
                     className="h-9 min-w-0 flex-1 text-sm"
                   />
-                  <Button size="icon" className="h-9 w-9 shrink-0" onClick={send} disabled={streaming}>
+                  <Button
+                    size="icon"
+                    className="h-9 w-9 shrink-0"
+                    onClick={send}
+                    disabled={streaming || !sessionId || (!input.trim() && !offer.trim())}
+                    aria-label="Send"
+                  >
                     <Send className="h-4 w-4" />
                   </Button>
                 </div>

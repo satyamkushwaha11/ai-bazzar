@@ -74,6 +74,12 @@ export function BasketHaggle({ listTotal, onLocked }: { listTotal: number; onLoc
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: text, buyerOffer }),
       });
+      if (res.status === 429) {
+        const body = (await res.json().catch(() => null)) as { message?: string } | null;
+        setMessages((m) => m.slice(0, -2));
+        toast.message(body?.message ?? 'Slow down a little — try again in a moment.');
+        return;
+      }
       if (!res.ok || !res.body) throw new Error(await res.text().catch(() => 'Failed'));
 
       const reader = res.body.getReader();

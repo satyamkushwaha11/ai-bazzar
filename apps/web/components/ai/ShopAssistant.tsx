@@ -75,6 +75,12 @@ export function ShopAssistant() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: q, history }),
       });
+      if (res.status === 429) {
+        const body = (await res.json().catch(() => null)) as { message?: string } | null;
+        setMessages((m) => m.slice(0, -2));
+        toast.message(body?.message ?? 'Slow down a little — try again in a moment.');
+        return;
+      }
       if (!res.ok || !res.body) throw new Error(await res.text().catch(() => 'Request failed'));
 
       const reader = res.body.getReader();
@@ -131,7 +137,7 @@ export function ShopAssistant() {
       if (cartTouched) utils.cart.get.invalidate();
       patchLast({ pending: false, tool: undefined });
     } catch (e) {
-      toast.error(e instanceof Error && e.message.includes('Rate') ? 'Slow down a moment.' : 'Something went wrong');
+      toast.error('Connection hiccup — please try again.');
       setMessages((m) => m.slice(0, -1));
     } finally {
       setBusy(false);
