@@ -7,31 +7,37 @@ import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { PasswordInput } from '@/components/auth/PasswordInput';
+import { safeNext } from '@/lib/safe-redirect';
 
-/**
- * `googleEnabled` is resolved on the server and passed in — the Google provider
- * is only registered when its keys exist (see server/auth.ts), so rendering the
- * button unconditionally would give a dead control that errors on click for any
- * deploy without AUTH_GOOGLE_ID.
- */
-export function LoginForm({ googleEnabled }: { googleEnabled: boolean }) {
+export function LoginForm() {
   const router = useRouter();
   const params = useSearchParams();
-  const next = params.get('next') ?? '/';
-  const [email, setEmail] = React.useState('');
+  // `next` is attacker-controllable — only same-site paths are honoured.
+  const next = safeNext(params.get('next'));
+  const [email, setEmail] = React.useState(params.get('email') ?? '');
   const [password, setPassword] = React.useState('');
   const [loading, setLoading] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
+    setError(null);
     setLoading(true);
-    const res = await signIn('credentials', { email, password, redirect: false });
+    const res = await signIn('credentials', { email: email.trim(), password, redirect: false });
     setLoading(false);
     if (res?.error) {
-      toast.error('Invalid email or password');
+      // Inline, next to the form — a toast vanishes before people read it.
+      setError(
+        res.code === 'rate_limited'
+          ? 'Too many sign-in attempts. Please wait a few minutes and try again — or reset your password.'
+          : 'That email and password don’t match. Check for typos, or reset your password.',
+      );
+      setPassword('');
     } else {
       toast.success('Welcome back');
       router.push(next);
+      router.refresh();
     }
   }
 
@@ -39,35 +45,50 @@ export function LoginForm({ googleEnabled }: { googleEnabled: boolean }) {
     <div>
       <h1 className="font-display text-3xl">Welcome back</h1>
       <p className="mt-1 text-sm text-muted-foreground">Sign in to continue.</p>
-      <form onSubmit={onSubmit} className="mt-6 space-y-4">
+      <form onSubmit={onSubmit} className="mt-6 space-y-4" noValidate={false}>
         <div className="space-y-1.5">
           <Label htmlFor="email">Email</Label>
-          <Input id="email" type="email" autoComplete="email" required value={email} onChange={(e) => setEmail(e.target.value)} />
+          <Input
+            id="email"
+            type="email"
+            autoComplete="email"
+            inputMode="email"
+            autoFocus={!email}
+            required
+            maxLength={254}
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+          />
         </div>
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">
             <Label htmlFor="password">Password</Label>
-            <Link href="/forgot" className="text-xs text-muted-foreground hover:text-fg">
-              Forgot?
+            <Link
+              href={`/forgot${email ? `?email=${encodeURIComponent(email.trim())}` : ''}`}
+              className="text-xs text-muted-foreground hover:text-fg"
+            >
+              Forgot password?
             </Link>
           </div>
-          <Input id="password" type="password" autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} />
+          <PasswordInput
+            id="password"
+            autoComplete="current-password"
+            autoFocus={!!email}
+            required
+            maxLength={128}
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
         </div>
+        {error && (
+          <p role="alert" className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+            {error}
+          </p>
+        )}
         <Button type="submit" className="w-full" disabled={loading} size="lg">
           {loading ? 'Signing in…' : 'Sign in'}
         </Button>
       </form>
-
-      {googleEnabled && (
-        <>
-          <div className="my-4 flex items-center gap-3 text-xs text-muted-foreground">
-            <div className="h-px flex-1 bg-border" /> or <div className="h-px flex-1 bg-border" />
-          </div>
-          <Button variant="outline" className="w-full" onClick={() => signIn('google', { callbackUrl: next })}>
-            Continue with Google
-          </Button>
-        </>
-      )}
 
       <p className="mt-6 text-center text-sm text-muted-foreground">
         New here?{' '}

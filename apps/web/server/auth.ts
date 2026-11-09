@@ -1,12 +1,11 @@
-import NextAuth, { type DefaultSession } from 'next-auth';
+import NextAuth, { CredentialsSignin, type DefaultSession } from 'next-auth';
 import Credentials from 'next-auth/providers/credentials';
-import Google from 'next-auth/providers/google';
 import { PrismaAdapter } from '@auth/prisma-adapter';
 import { z } from 'zod';
 import { prisma } from './db';
 import { Role } from '@repo/db';
-import { verifyPassword } from './services/password';
-import { googleAuthEnabled } from './auth-config';
+import { hashPassword, verifyPassword } from './services/password';
+import { checkLimit, clientIp, ratelimits } from './redis';
 
 declare module 'next-auth' {
   interface Session {
@@ -21,54 +20,66 @@ declare module 'next-auth' {
 }
 
 const credentialsSchema = z.object({
-  email: z.string().email(),
-  password: z.string().min(8),
+  email: z.string().trim().toLowerCase().email().max(254),
+  password: z.string().min(1).max(128),
 });
 
 /**
- * Google is only registered when it is actually configured.
- *
- * Auth.js validates provider config at construction, so an unconditional
- * Google() with an undefined clientId throws and takes ALL sign-in down with it
- * — including email/password, which needs no Google keys at all. That makes
- * AUTH_GOOGLE_ID a hidden hard requirement for every deploy.
- *
- * Matches how the rest of the app treats optional integrations (see
- * ai/client.ts, redis.ts, services/razorpay.ts): degrade, don't crash.
- *
- * The flag lives in auth-config.ts so pages can read it without importing this
- * module — which would pull Prisma into their bundle. Single source of truth.
+ * Surfaced to the client as `res.code`, so the form can say "too many attempts,
+ * wait a few minutes" instead of a misleading "wrong password".
  */
-const googleConfigured = googleAuthEnabled;
+class RateLimitedSignin extends CredentialsSignin {
+  override code = 'rate_limited';
+}
 
+/**
+ * Verified against when the email doesn't exist, so "no such user" and "wrong
+ * password" take the same time. Without it, response timing alone reveals
+ * which emails have accounts.
+ */
+const DUMMY_HASH = hashPassword('timing-equaliser-not-a-real-password');
+
+/**
+ * Email + password only. Google sign-in was removed deliberately; accounts that
+ * were created through Google have no password and can set one through
+ * "Forgot password" (see services/password-reset.ts).
+ */
 export const { handlers, auth, signIn, signOut } = NextAuth({
   adapter: PrismaAdapter(prisma),
-  session: { strategy: 'jwt' },
   pages: { signIn: '/login', error: '/login' },
   trustHost: true,
+  // 7 days rather than Auth.js's 30: a stolen JWT can't be revoked server-side,
+  // so a shorter life bounds the damage. Active users are re-issued silently.
+  session: { strategy: 'jwt', maxAge: 7 * 24 * 3600, updateAge: 24 * 3600 },
   providers: [
-    ...(googleConfigured
-      ? [
-          Google({
-            clientId: process.env.AUTH_GOOGLE_ID!,
-            clientSecret: process.env.AUTH_GOOGLE_SECRET!,
-            allowDangerousEmailAccountLinking: true,
-          }),
-        ]
-      : []),
     Credentials({
       name: 'Email & Password',
       credentials: {
         email: { label: 'Email', type: 'email' },
         password: { label: 'Password', type: 'password' },
       },
-      authorize: async (raw) => {
+      authorize: async (raw, request) => {
         const parsed = credentialsSchema.safeParse(raw);
         if (!parsed.success) return null;
-        const user = await prisma.user.findUnique({ where: { email: parsed.data.email } });
-        if (!user?.passwordHash) return null;
-        const ok = verifyPassword(parsed.data.password, user.passwordHash);
-        if (!ok) return null;
+        const { email, password } = parsed.data;
+
+        /*
+         * Two buckets: per IP stops one machine spraying many accounts; per
+         * email stops a botnet grinding one account from many IPs.
+         */
+        const ip = request instanceof Request ? clientIp(request.headers) : 'unknown';
+        const [byIp, byEmail] = await Promise.all([
+          checkLimit(ratelimits.login, `ip:${ip}`),
+          checkLimit(ratelimits.login, `email:${email}`),
+        ]);
+        if (!byIp.success || !byEmail.success) throw new RateLimitedSignin();
+
+        // Case-insensitive: older accounts may have been stored mixed-case.
+        const user = await prisma.user.findFirst({
+          where: { email: { equals: email, mode: 'insensitive' } },
+        });
+        const ok = verifyPassword(password, user?.passwordHash ?? DUMMY_HASH);
+        if (!user?.passwordHash || !ok) return null;
         return { id: user.id, email: user.email, name: user.name, image: user.image, role: user.role };
       },
     }),
