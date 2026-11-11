@@ -8,6 +8,9 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { trpc } from '@/lib/trpc/client';
+import { PasswordInput, PasswordStrength } from '@/components/auth/PasswordInput';
+import { passwordProblem } from '@/lib/password-policy';
+import { safeNext } from '@/lib/safe-redirect';
 
 /**
  * Split out of page.tsx so useSearchParams sits inside a Suspense boundary.
@@ -16,24 +19,52 @@ import { trpc } from '@/lib/trpc/client';
 export function SignupForm() {
   const router = useRouter();
   const params = useSearchParams();
-  const next = params.get('next') ?? '/';
+  const next = safeNext(params.get('next'));
   const isSeller = params.get('role') === 'seller';
   const signup = trpc.auth.signup.useMutation();
   const [name, setName] = React.useState('');
   const [email, setEmail] = React.useState('');
   const [password, setPassword] = React.useState('');
+  const [error, setError] = React.useState<React.ReactNode>(null);
+  const problem = password ? passwordProblem(password, email) : null;
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
+    setError(null);
+    if (problem) return;
     try {
-      await signup.mutateAsync({ name, email, password, role: isSeller ? 'SELLER' : 'BUYER' });
-      const res = await signIn('credentials', { email, password, redirect: false });
-      if (res?.error) throw new Error(res.error);
-      toast.success(isSeller ? 'Seller account created — pending approval' : 'Account created');
-      router.push(isSeller ? '/seller' : next);
-    } catch (e) {
-      toast.error((e as Error).message ?? 'Could not sign up');
+      await signup.mutateAsync({ name, email: email.trim(), password, role: isSeller ? 'SELLER' : 'BUYER' });
+    } catch (err) {
+      const e = err as { message?: string; data?: { code?: string; zodError?: unknown } };
+      if (e.data?.code === 'CONFLICT') {
+        setError(
+          <>
+            An account with this email already exists.{' '}
+            <Link href={`/login?email=${encodeURIComponent(email.trim())}&next=${encodeURIComponent(next)}`} className="font-medium underline">
+              Sign in
+            </Link>{' '}
+            or{' '}
+            <Link href={`/forgot?email=${encodeURIComponent(email.trim())}`} className="font-medium underline">
+              reset your password
+            </Link>
+            .
+          </>,
+        );
+      } else if (e.data?.zodError) {
+        setError('Please check your details — name needs 2+ characters and the email must be valid.');
+      } else {
+        setError(e.message ?? 'Could not create your account. Please try again.');
+      }
+      return;
     }
+    const res = await signIn('credentials', { email: email.trim(), password, redirect: false });
+    toast.success(isSeller ? 'Seller account created — pending approval' : 'Account created — welcome!');
+    if (res?.error) {
+      router.push(`/login?email=${encodeURIComponent(email.trim())}`);
+      return;
+    }
+    router.push(isSeller ? '/seller' : next);
+    router.refresh();
   }
 
   return (
@@ -47,17 +78,23 @@ export function SignupForm() {
       <form onSubmit={onSubmit} className="mt-6 space-y-4">
         <div className="space-y-1.5">
           <Label htmlFor="name">{isSeller ? 'Store name' : 'Full name'}</Label>
-          <Input id="name" required value={name} onChange={(e) => setName(e.target.value)} />
+          <Input id="name" required autoComplete={isSeller ? 'organization' : 'name'} minLength={2} maxLength={80} value={name} onChange={(e) => setName(e.target.value)} />
         </div>
         <div className="space-y-1.5">
           <Label htmlFor="email">Email</Label>
-          <Input id="email" type="email" required autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} />
+          <Input id="email" type="email" inputMode="email" required maxLength={254} autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} />
         </div>
         <div className="space-y-1.5">
           <Label htmlFor="password">Password</Label>
-          <Input id="password" type="password" required minLength={8} autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+          <PasswordInput id="password" required minLength={8} maxLength={128} autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+          <PasswordStrength value={password} problem={problem} />
         </div>
-        <Button type="submit" className="w-full" size="lg" disabled={signup.isPending}>
+        {error && (
+          <p role="alert" className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+            {error}
+          </p>
+        )}
+        <Button type="submit" className="w-full" size="lg" disabled={signup.isPending || !!problem}>
           {signup.isPending ? 'Creating…' : isSeller ? 'Create seller account' : 'Create account'}
         </Button>
       </form>
