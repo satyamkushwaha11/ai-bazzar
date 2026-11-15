@@ -9,7 +9,7 @@ Sellers set a private floor (`minPrice`) and a public list price; the AI haggles
 - **AI negotiation chat**: streaming SSE conversation, deterministic pricing engine + LLM persona, locked-offer flow with 10-min expiry.
 - **Seller dashboard**: product CRUD with min/list pricing per variant, order management, analytics, negotiation policy.
 - **Admin dashboard**: seller approval, users, orders, categories, platform stats.
-- **Auth**: Auth.js v5 (credentials + Google), role-based middleware (BUYER / SELLER / ADMIN).
+- **Auth**: Auth.js v5 (email + password; rate-limited sign-in, forgot/reset password via emailed one-time link), role-based middleware (BUYER / SELLER / ADMIN).
 - **Type-safe API**: tRPC v11 + Zod, shared with the React client.
 
 ## Stack
